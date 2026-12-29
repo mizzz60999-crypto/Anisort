@@ -5,9 +5,12 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.graphics.Color as AndroidColor
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Handler
+import android.os.Looper
 import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
@@ -158,9 +161,13 @@ import com.example.ui.components.SubtitleOverlay
 import com.example.ui.components.SubtitleStudioSheet
 import com.example.ui.components.formatPlayerMs
 import com.example.ui.player.AnimeAudioDspProcessor
-import com.example.ui.player.AnimeUpscaleEffect
 import com.example.ui.player.AnimeUpscaleMode
+import com.example.ui.player.UpscaleRuntimeState
+import com.example.ui.player.buildUpscaleEffects
 import com.example.ui.player.AudioModePreset
+import com.example.ui.player.DetectedAudioDevice
+import com.example.ui.player.EarbudDeviceDetector
+import com.example.ui.player.EarbudProfile
 import com.example.ui.player.PlayerAudioEngine
 import com.example.ui.player.WatchedGuard
 import com.example.ui.theme.JetBrainsMono
@@ -263,7 +270,12 @@ fun AnimePlayerScreen(
     var privacyFocusEnabled by remember { mutableStateOf(false) }
     var spatial3dEnabled by remember { mutableStateOf(false) }
     var audioModePreset by remember { mutableStateOf(AudioModePreset.STRONG) }
+    var selectedEarbudProfile by remember { mutableStateOf(EarbudProfile.AUTO) }
+    var detectedAudioDevice by remember { mutableStateOf(EarbudDeviceDetector.detectCurrentOutput(context)) }
     var upscaleMode by remember { mutableStateOf(AnimeUpscaleMode.OFF) }
+    var lastAppliedUpscaleMode by remember { mutableStateOf(AnimeUpscaleMode.OFF) }
+    var upscaleCompareSplit by remember { mutableStateOf(false) }
+    val upscaleRuntimeState = remember { UpscaleRuntimeState() }
     var hasAppliedUpscaleOnce by remember { mutableStateOf(false) }
     var hasCustomBrightness by remember { mutableStateOf(false) }
     var activeSkipInterval by remember { mutableStateOf<SkipInterval?>(null) }
@@ -364,9 +376,11 @@ fun AnimePlayerScreen(
     }
 
     fun applyAudioEffects() {
+        val activeEarbud = EarbudProfile.resolveActive(selectedEarbudProfile, detectedAudioDevice.matchedProfile)
         audioDspProcessor.privacyEnabled = privacyFocusEnabled
         audioDspProcessor.spatialEnabled = spatial3dEnabled && !privacyFocusEnabled
         audioDspProcessor.preset = audioModePreset
+        audioDspProcessor.activeEarbudProfile = activeEarbud
         audioEngine.apply(
             sessionId = exoPlayer.audioSessionId,
             boostPercent = audioBoostPercent,
@@ -376,18 +390,79 @@ fun AnimePlayerScreen(
         )
     }
 
-    LaunchedEffect(upscaleMode) {
-        if (!hasAppliedUpscaleOnce && upscaleMode == AnimeUpscaleMode.OFF) return@LaunchedEffect
-        hasAppliedUpscaleOnce = true
-        runCatching {
-            val effects = if (upscaleMode == AnimeUpscaleMode.OFF) emptyList()
-            else listOf(AnimeUpscaleEffect(upscaleMode))
-            exoPlayer.setVideoEffects(effects)
-            if (!exoPlayer.isPlaying && exoPlayer.playbackState != Player.STATE_IDLE) {
-                exoPlayer.seekTo(exoPlayer.currentPosition.coerceAtLeast(0L))
+    // Live permission-free Bluetooth / BLE / USB-C / wired earbud detection
+    DisposableEffect(audioManager) {
+        val callback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                val updated = EarbudDeviceDetector.detectCurrentOutput(context)
+                val changed = updated != detectedAudioDevice
+                detectedAudioDevice = updated
+                val resolved = EarbudProfile.resolveActive(selectedEarbudProfile, updated.matchedProfile)
+                audioDspProcessor.activeEarbudProfile = resolved
+                if (changed && updated.isHeadphoneOrEarbud && selectedEarbudProfile == EarbudProfile.AUTO) {
+                    showTransientToast(
+                        if (resolved != EarbudProfile.STANDARD) "Earbuds tuned: ${resolved.displayName}"
+                        else "Connected: ${updated.deviceName}"
+                    )
+                }
             }
-        }.onFailure {
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                val updated = EarbudDeviceDetector.detectCurrentOutput(context)
+                detectedAudioDevice = updated
+                audioDspProcessor.activeEarbudProfile =
+                    EarbudProfile.resolveActive(selectedEarbudProfile, updated.matchedProfile)
+            }
+        }
+        val mainHandler = Handler(Looper.getMainLooper())
+        audioManager.registerAudioDeviceCallback(callback, mainHandler)
+        onDispose {
+            runCatching { audioManager.unregisterAudioDeviceCallback(callback) }
+        }
+    }
+
+    fun applyUpscalePipeline(newMode: AnimeUpscaleMode) {
+        upscaleRuntimeState.splitCompare = upscaleCompareSplit
+        val wasPlaying = exoPlayer.playWhenReady
+        val savedPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val curItem = exoPlayer.currentMediaItem
+        val hadActivePipeline = hasAppliedUpscaleOnce
+        if (newMode != AnimeUpscaleMode.OFF) {
+            hasAppliedUpscaleOnce = true
+        }
+        runCatching {
+            val effects = buildUpscaleEffects(newMode, upscaleRuntimeState)
+            if (curItem != null && exoPlayer.playbackState != Player.STATE_IDLE) {
+                exoPlayer.stop()
+                exoPlayer.setVideoEffects(effects)
+                exoPlayer.setMediaItem(curItem, savedPos)
+                exoPlayer.prepare()
+                exoPlayer.playWhenReady = wasPlaying
+            } else if (newMode != AnimeUpscaleMode.OFF || hadActivePipeline) {
+                exoPlayer.setVideoEffects(effects)
+            }
+        }.onFailure { err ->
+            android.util.Log.e("AnimeUpscale", "Failed to apply upscaler mode $newMode", err)
+            upscaleMode = AnimeUpscaleMode.OFF
+            lastAppliedUpscaleMode = AnimeUpscaleMode.OFF
+            upscaleCompareSplit = false
+            upscaleRuntimeState.splitCompare = false
             showTransientToast("GPU Upscaler unavailable on this decoder")
+        }
+    }
+
+    // Mode change requires stop() -> setVideoEffects() -> prepare() in Media3 1.6.x
+    LaunchedEffect(upscaleMode) {
+        if (upscaleMode == lastAppliedUpscaleMode) return@LaunchedEffect
+        lastAppliedUpscaleMode = upscaleMode
+        applyUpscalePipeline(upscaleMode)
+    }
+
+    // Split-Screen Compare updates a @Volatile GL flag instantaneously (zero rebuffer)
+    LaunchedEffect(upscaleCompareSplit) {
+        upscaleRuntimeState.splitCompare = upscaleCompareSplit
+        if (upscaleMode != AnimeUpscaleMode.OFF && !exoPlayer.isPlaying && exoPlayer.playbackState != Player.STATE_IDLE) {
+            exoPlayer.seekTo(exoPlayer.currentPosition.coerceAtLeast(0L))
         }
     }
 
@@ -641,6 +716,12 @@ fun AnimePlayerScreen(
         } else {
             exoPlayer.setMediaItem(item, 0L)
         }
+        // Media3 requires setVideoEffects() BEFORE prepare()
+        if (upscaleMode != AnimeUpscaleMode.OFF || hasAppliedUpscaleOnce) {
+            upscaleRuntimeState.splitCompare = upscaleCompareSplit
+            exoPlayer.setVideoEffects(buildUpscaleEffects(upscaleMode, upscaleRuntimeState))
+            lastAppliedUpscaleMode = upscaleMode
+        }
         exoPlayer.setPlaybackSpeed(playbackSpeed)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
@@ -716,6 +797,33 @@ fun AnimePlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val isEffectsError = error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED ||
+                    generateSequence(error.cause) { it.cause }.any {
+                        it.javaClass.name.contains("VideoFrameProcessing", ignoreCase = true) ||
+                            it.javaClass.name.contains("GlUtil", ignoreCase = true)
+                    }
+                if (upscaleMode != AnimeUpscaleMode.OFF && isEffectsError) {
+                    val reason = error.cause?.message ?: error.errorCodeName
+                    android.util.Log.e("AnimeUpscale", "Video effects pipeline failed: $reason", error)
+                    upscaleCompareSplit = false
+                    upscaleRuntimeState.splitCompare = false
+                    upscaleMode = AnimeUpscaleMode.OFF
+                    lastAppliedUpscaleMode = AnimeUpscaleMode.OFF
+                    val curItem = exoPlayer.currentMediaItem
+                    val savedPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    val wasPlaying = exoPlayer.playWhenReady
+                    runCatching {
+                        exoPlayer.stop()
+                        exoPlayer.setVideoEffects(emptyList())
+                        if (curItem != null) {
+                            exoPlayer.setMediaItem(curItem, savedPos)
+                            exoPlayer.prepare()
+                            exoPlayer.playWhenReady = wasPlaying
+                        }
+                    }
+                    showTransientToast("Upscaler disabled: GPU shader error ($reason)")
+                    return
+                }
                 isBuffering = false
                 errorMessage = "This video format couldn't be played by the built-in player. Try opening it in an external player like VLC or MX Player."
                 showControls = true
@@ -1310,6 +1418,51 @@ fun AnimePlayerScreen(
                     .size(48.dp)
                     .align(Alignment.Center)
             )
+        }
+
+        // Split-screen compare label pill (Original | Upscaled)
+        AnimatedVisibility(
+            visible = upscaleCompareSplit && upscaleMode != AnimeUpscaleMode.OFF && !isLocked && errorMessage == null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(top = if (showControls) 64.dp else 14.dp)
+        ) {
+            Surface(
+                color = Color(0xFF0E131D).copy(alpha = 0.85f),
+                shape = RoundedCornerShape(999.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable {
+                        upscaleCompareSplit = false
+                        showTransientToast("Split Compare OFF")
+                    }
+                    .testTag("upscale_split_badge")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Original",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = Color.White.copy(alpha = 0.86f)
+                    )
+                    Text(
+                        text = "|",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = upscaleMode.label,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
         }
 
         // Playback error card with external fallback
@@ -1934,7 +2087,10 @@ fun AnimePlayerScreen(
             privacyFocusEnabled = privacyFocusEnabled,
             spatial3dEnabled = spatial3dEnabled,
             audioModePreset = audioModePreset,
+            selectedEarbudProfile = selectedEarbudProfile,
+            detectedAudioDevice = detectedAudioDevice,
             upscaleMode = upscaleMode,
+            upscaleCompareSplit = upscaleCompareSplit,
             isSystemSpatializerAvailable = audioEngine.isSystemSpatializerAvailable,
             onDisableSubtitles = {
                 exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
@@ -1985,12 +2141,25 @@ fun AnimePlayerScreen(
                 applyAudioEffects()
                 showTransientToast("Audio strength: ${newPreset.label}")
             },
+            onEarbudProfileChange = { profile ->
+                selectedEarbudProfile = profile
+                applyAudioEffects()
+                val active = EarbudProfile.resolveActive(profile, detectedAudioDevice.matchedProfile)
+                showTransientToast(
+                    if (profile == EarbudProfile.AUTO) "Earbuds: Auto (${active.shortLabel})"
+                    else "Earbuds: ${profile.displayName}"
+                )
+            },
             onUpscaleModeChange = { newMode ->
                 upscaleMode = newMode
                 showTransientToast(
                     if (newMode == AnimeUpscaleMode.OFF) "Upscaler OFF"
-                    else "Upscaler: ${newMode.label}"
+                    else "Upscaler: ${newMode.label} (${newMode.passCount}-pass)"
                 )
+            },
+            onUpscaleCompareSplitChange = { enabled ->
+                upscaleCompareSplit = enabled
+                showTransientToast(if (enabled) "Split Compare ON" else "Split Compare OFF")
             },
             onDismiss = { showTracksSheet = false }
         )

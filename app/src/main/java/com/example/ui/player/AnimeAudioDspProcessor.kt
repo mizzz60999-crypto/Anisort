@@ -31,6 +31,7 @@ class AnimeAudioDspProcessor : BaseAudioProcessor() {
     @Volatile var privacyEnabled: Boolean = false
     @Volatile var spatialEnabled: Boolean = false
     @Volatile var preset: AudioModePreset = AudioModePreset.STRONG
+    @Volatile var activeEarbudProfile: EarbudProfile = EarbudProfile.STANDARD
 
     private var sampleRate: Int = 48_000
     private var channelCount: Int = 2
@@ -42,6 +43,14 @@ class AnimeAudioDspProcessor : BaseAudioProcessor() {
     // Biquad peaking EQ state (per channel L/R) for Privacy vocal presence
     private var pkX1L = 0f; private var pkX2L = 0f; private var pkY1L = 0f; private var pkY2L = 0f
     private var pkX1R = 0f; private var pkX2R = 0f; private var pkY1R = 0f; private var pkY2R = 0f
+
+    // 3-band Biquad EQ state (per channel L/R) for Earbud acoustic compensation
+    private var ebLoX1L = 0f; private var ebLoX2L = 0f; private var ebLoY1L = 0f; private var ebLoY2L = 0f
+    private var ebLoX1R = 0f; private var ebLoX2R = 0f; private var ebLoY1R = 0f; private var ebLoY2R = 0f
+    private var ebMdX1L = 0f; private var ebMdX2L = 0f; private var ebMdY1L = 0f; private var ebMdY2L = 0f
+    private var ebMdX1R = 0f; private var ebMdX2R = 0f; private var ebMdY1R = 0f; private var ebMdY2R = 0f
+    private var ebHiX1L = 0f; private var ebHiX2L = 0f; private var ebHiY1L = 0f; private var ebHiY2L = 0f
+    private var ebHiX1R = 0f; private var ebHiX2R = 0f; private var ebHiY1R = 0f; private var ebHiY2R = 0f
 
     // Haas precedence micro-delay circular buffers for 360° Spatial Sound
     private var delayL = FloatArray(1)
@@ -78,6 +87,12 @@ class AnimeAudioDspProcessor : BaseAudioProcessor() {
         hpX1R = 0f; hpX2R = 0f; hpY1R = 0f; hpY2R = 0f
         pkX1L = 0f; pkX2L = 0f; pkY1L = 0f; pkY2L = 0f
         pkX1R = 0f; pkX2R = 0f; pkY1R = 0f; pkY2R = 0f
+        ebLoX1L = 0f; ebLoX2L = 0f; ebLoY1L = 0f; ebLoY2L = 0f
+        ebLoX1R = 0f; ebLoX2R = 0f; ebLoY1R = 0f; ebLoY2R = 0f
+        ebMdX1L = 0f; ebMdX2L = 0f; ebMdY1L = 0f; ebMdY2L = 0f
+        ebMdX1R = 0f; ebMdX2R = 0f; ebMdY1R = 0f; ebMdY2R = 0f
+        ebHiX1L = 0f; ebHiX2L = 0f; ebHiY1L = 0f; ebHiY2L = 0f
+        ebHiX1R = 0f; ebHiX2R = 0f; ebHiY1R = 0f; ebHiY2R = 0f
         delayL.fill(0f)
         delayR.fill(0f)
         delayWriteIdx = 0
@@ -93,8 +108,9 @@ class AnimeAudioDspProcessor : BaseAudioProcessor() {
         val privacy = privacyEnabled
         val spatial = spatialEnabled && !privacy
         val activePreset = preset
+        val earbud = if (activeEarbudProfile.hasEqAdjustment) activeEarbudProfile else null
 
-        if (!privacy && !spatial) {
+        if (!privacy && !spatial && earbud == null) {
             outBuffer.put(inputBuffer)
             outBuffer.flip()
             return
@@ -104,9 +120,9 @@ class AnimeAudioDspProcessor : BaseAudioProcessor() {
         outBuffer.order(ByteOrder.LITTLE_ENDIAN)
 
         if (channelCount == 2) {
-            processStereo(inputBuffer, outBuffer, privacy, spatial, activePreset)
+            processStereo(inputBuffer, outBuffer, privacy, spatial, activePreset, earbud)
         } else {
-            processOtherChannels(inputBuffer, outBuffer, privacy, activePreset)
+            processOtherChannels(inputBuffer, outBuffer, privacy, activePreset, earbud)
         }
         outBuffer.flip()
     }
@@ -116,7 +132,8 @@ class AnimeAudioDspProcessor : BaseAudioProcessor() {
         output: ByteBuffer,
         privacy: Boolean,
         spatial: Boolean,
-        activePreset: AudioModePreset
+        activePreset: AudioModePreset,
+        earbud: EarbudProfile?
     ) {
         val sr = sampleRate.toFloat()
 
@@ -155,6 +172,18 @@ class AnimeAudioDspProcessor : BaseAudioProcessor() {
             AudioModePreset.STRONG -> 0.22f
             AudioModePreset.EXTREME -> 0.30f
         }
+        // Earbud 3-band EQ coefficients (skip positive bass lift while Privacy mode is active)
+        val ebLo = earbud?.let { eb ->
+            val db = if (privacy && eb.lowShelfDb > 0f) 0f else eb.lowShelfDb
+            if (db != 0f) computeLowShelf(eb.lowShelfHz, sr, db) else null
+        }
+        val ebMd = earbud?.let { eb ->
+            if (eb.midPeakDb != 0f) computePeak(eb.midPeakHz, sr, eb.midPeakQ, eb.midPeakDb) else null
+        }
+        val ebHi = earbud?.let { eb ->
+            if (eb.highShelfDb != 0f) computeHighShelf(eb.highShelfHz, sr, eb.highShelfDb) else null
+        }
+
         val bufLen = delayL.size
         val delaySamples = (sr * haasMs / 1000f).toInt().coerceIn(1, bufLen - 1)
         val crossLpAlpha = 0.22f
@@ -162,6 +191,26 @@ class AnimeAudioDspProcessor : BaseAudioProcessor() {
         while (input.remaining() >= 4) {
             var l = input.short / 32768f
             var r = input.short / 32768f
+
+            // Apply earbud acoustic tuning first so Privacy/Spatial stack cleanly on balanced tone
+            if (ebLo != null) {
+                val yL = ebLo.b0 * l + ebLo.b1 * ebLoX1L + ebLo.b2 * ebLoX2L - ebLo.a1 * ebLoY1L - ebLo.a2 * ebLoY2L
+                ebLoX2L = ebLoX1L; ebLoX1L = l; ebLoY2L = ebLoY1L; ebLoY1L = yL; l = yL
+                val yR = ebLo.b0 * r + ebLo.b1 * ebLoX1R + ebLo.b2 * ebLoX2R - ebLo.a1 * ebLoY1R - ebLo.a2 * ebLoY2R
+                ebLoX2R = ebLoX1R; ebLoX1R = r; ebLoY2R = ebLoY1R; ebLoY1R = yR; r = yR
+            }
+            if (ebMd != null) {
+                val yL = ebMd.b0 * l + ebMd.b1 * ebMdX1L + ebMd.b2 * ebMdX2L - ebMd.a1 * ebMdY1L - ebMd.a2 * ebMdY2L
+                ebMdX2L = ebMdX1L; ebMdX1L = l; ebMdY2L = ebMdY1L; ebMdY1L = yL; l = yL
+                val yR = ebMd.b0 * r + ebMd.b1 * ebMdX1R + ebMd.b2 * ebMdX2R - ebMd.a1 * ebMdY1R - ebMd.a2 * ebMdY2R
+                ebMdX2R = ebMdX1R; ebMdX1R = r; ebMdY2R = ebMdY1R; ebMdY1R = yR; r = yR
+            }
+            if (ebHi != null) {
+                val yL = ebHi.b0 * l + ebHi.b1 * ebHiX1L + ebHi.b2 * ebHiX2L - ebHi.a1 * ebHiY1L - ebHi.a2 * ebHiY2L
+                ebHiX2L = ebHiX1L; ebHiX1L = l; ebHiY2L = ebHiY1L; ebHiY1L = yL; l = yL
+                val yR = ebHi.b0 * r + ebHi.b1 * ebHiX1R + ebHi.b2 * ebHiX2R - ebHi.a1 * ebHiY1R - ebHi.a2 * ebHiY2R
+                ebHiX2R = ebHiX1R; ebHiX1R = r; ebHiY2R = ebHiY1R; ebHiY1R = yR; r = yR
+            }
 
             if (privacy && hp != null && pk != null) {
                 // Narrow stereo image toward forward center
@@ -220,9 +269,10 @@ class AnimeAudioDspProcessor : BaseAudioProcessor() {
         input: ByteBuffer,
         output: ByteBuffer,
         privacy: Boolean,
-        activePreset: AudioModePreset
+        activePreset: AudioModePreset,
+        earbud: EarbudProfile?
     ) {
-        if (!privacy) {
+        if (!privacy && earbud == null) {
             output.put(input)
             return
         }
@@ -232,12 +282,21 @@ class AnimeAudioDspProcessor : BaseAudioProcessor() {
             AudioModePreset.STRONG -> 240f
             AudioModePreset.EXTREME -> 320f
         }
-        val hp = computeHighPass(hpFreq, sr, 0.707f)
+        val hp = if (privacy) computeHighPass(hpFreq, sr, 0.707f) else null
+        val ebMd = earbud?.let { eb ->
+            if (eb.midPeakDb != 0f) computePeak(eb.midPeakHz, sr, eb.midPeakQ, eb.midPeakDb) else null
+        }
         while (input.remaining() >= 2) {
-            val s = input.short / 32768f
-            val h = hp.b0 * s + hp.b1 * hpX1L + hp.b2 * hpX2L - hp.a1 * hpY1L - hp.a2 * hpY2L
-            hpX2L = hpX1L; hpX1L = s; hpY2L = hpY1L; hpY1L = h
-            output.putShort(softLimitToShort(h))
+            var s = input.short / 32768f
+            if (ebMd != null) {
+                val y = ebMd.b0 * s + ebMd.b1 * ebMdX1L + ebMd.b2 * ebMdX2L - ebMd.a1 * ebMdY1L - ebMd.a2 * ebMdY2L
+                ebMdX2L = ebMdX1L; ebMdX1L = s; ebMdY2L = ebMdY1L; ebMdY1L = y; s = y
+            }
+            if (hp != null) {
+                val h = hp.b0 * s + hp.b1 * hpX1L + hp.b2 * hpX2L - hp.a1 * hpY1L - hp.a2 * hpY2L
+                hpX2L = hpX1L; hpX1L = s; hpY2L = hpY1L; hpY1L = h; s = h
+            }
+            output.putShort(softLimitToShort(s))
         }
     }
 
@@ -272,6 +331,40 @@ class AnimeAudioDspProcessor : BaseAudioProcessor() {
                 b2 = (1f - alpha * a) / a0,
                 a1 = (-2f * cosW) / a0,
                 a2 = (1f - alpha / a) / a0
+            )
+        }
+
+        private fun computeLowShelf(freqHz: Float, sampleRate: Float, gainDb: Float): Biquad {
+            val a = 10.0.pow((gainDb / 40.0)).toFloat()
+            val omega = (2.0 * PI * freqHz / sampleRate).toFloat()
+            val sinW = sin(omega.toDouble()).toFloat()
+            val cosW = cos(omega.toDouble()).toFloat()
+            val alpha = sinW / 2f * sqrt(2f) // Butterworth shelf slope S=1
+            val twoSqrtAAlpha = 2f * sqrt(a) * alpha
+            val a0 = (a + 1f) + (a - 1f) * cosW + twoSqrtAAlpha
+            return Biquad(
+                b0 = (a * ((a + 1f) - (a - 1f) * cosW + twoSqrtAAlpha)) / a0,
+                b1 = (2f * a * ((a - 1f) - (a + 1f) * cosW)) / a0,
+                b2 = (a * ((a + 1f) - (a - 1f) * cosW - twoSqrtAAlpha)) / a0,
+                a1 = (-2f * ((a - 1f) + (a + 1f) * cosW)) / a0,
+                a2 = ((a + 1f) + (a - 1f) * cosW - twoSqrtAAlpha) / a0
+            )
+        }
+
+        private fun computeHighShelf(freqHz: Float, sampleRate: Float, gainDb: Float): Biquad {
+            val a = 10.0.pow((gainDb / 40.0)).toFloat()
+            val omega = (2.0 * PI * freqHz / sampleRate).toFloat()
+            val sinW = sin(omega.toDouble()).toFloat()
+            val cosW = cos(omega.toDouble()).toFloat()
+            val alpha = sinW / 2f * sqrt(2f)
+            val twoSqrtAAlpha = 2f * sqrt(a) * alpha
+            val a0 = (a + 1f) - (a - 1f) * cosW + twoSqrtAAlpha
+            return Biquad(
+                b0 = (a * ((a + 1f) + (a - 1f) * cosW + twoSqrtAAlpha)) / a0,
+                b1 = (-2f * a * ((a - 1f) + (a + 1f) * cosW)) / a0,
+                b2 = (a * ((a + 1f) + (a - 1f) * cosW - twoSqrtAAlpha)) / a0,
+                a1 = (2f * ((a - 1f) - (a + 1f) * cosW)) / a0,
+                a2 = ((a + 1f) - (a - 1f) * cosW - twoSqrtAAlpha) / a0
             )
         }
 

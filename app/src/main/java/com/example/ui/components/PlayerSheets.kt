@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
@@ -67,6 +68,8 @@ import com.example.data.PlaybackPositionEntity
 import com.example.parser.LibraryStatsCalculator
 import com.example.ui.player.AnimeUpscaleMode
 import com.example.ui.player.AudioModePreset
+import com.example.ui.player.DetectedAudioDevice
+import com.example.ui.player.EarbudProfile
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.LocalCustomizationConfig
 import kotlin.math.roundToInt
@@ -115,7 +118,10 @@ fun PlayerTracksSheet(
     privacyFocusEnabled: Boolean = false,
     spatial3dEnabled: Boolean = false,
     audioModePreset: AudioModePreset = AudioModePreset.STRONG,
+    selectedEarbudProfile: EarbudProfile = EarbudProfile.AUTO,
+    detectedAudioDevice: DetectedAudioDevice = DetectedAudioDevice.PHONE_SPEAKER,
     upscaleMode: AnimeUpscaleMode = AnimeUpscaleMode.OFF,
+    upscaleCompareSplit: Boolean = false,
     isSystemSpatializerAvailable: Boolean = false,
     onDisableSubtitles: () -> Unit,
     onSelectSubtitle: (PlayerSelectableTrack) -> Unit,
@@ -126,7 +132,9 @@ fun PlayerTracksSheet(
     onPrivacyFocusChange: (Boolean) -> Unit = {},
     onSpatial3dChange: (Boolean) -> Unit = {},
     onAudioModePresetChange: (AudioModePreset) -> Unit = {},
+    onEarbudProfileChange: (EarbudProfile) -> Unit = {},
     onUpscaleModeChange: (AnimeUpscaleMode) -> Unit = {},
+    onUpscaleCompareSplitChange: (Boolean) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val customConfig = LocalCustomizationConfig.current
@@ -318,9 +326,19 @@ fun PlayerTracksSheet(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
+            EarbudTuningCard(
+                selectedProfile = selectedEarbudProfile,
+                detectedDevice = detectedAudioDevice,
+                onSelectProfile = onEarbudProfileChange
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
             VideoUpscalerCard(
                 upscaleMode = upscaleMode,
-                onUpscaleModeChange = onUpscaleModeChange
+                splitCompare = upscaleCompareSplit,
+                onUpscaleModeChange = onUpscaleModeChange,
+                onSplitCompareChange = onUpscaleCompareSplitChange
             )
         }
     }
@@ -447,24 +465,39 @@ fun AudioFocusModesCard(
 @Composable
 fun VideoUpscalerCard(
     upscaleMode: AnimeUpscaleMode,
-    onUpscaleModeChange: (AnimeUpscaleMode) -> Unit
+    splitCompare: Boolean = false,
+    onUpscaleModeChange: (AnimeUpscaleMode) -> Unit,
+    onSplitCompareChange: (Boolean) -> Unit = {}
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Icon(
-                imageVector = Icons.Filled.AutoFixHigh,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(18.dp)
-            )
-            Text(
-                text = "GPU Video Upscaler",
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.secondary
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.AutoFixHigh,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "GPU Video Upscaler (Anime4K)",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+            if (upscaleMode != AnimeUpscaleMode.OFF) {
+                Text(
+                    text = "${upscaleMode.passCount}-pass",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
         }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -479,11 +512,150 @@ fun VideoUpscalerCard(
                 )
             }
         }
+        if (upscaleMode != AnimeUpscaleMode.OFF) {
+            Surface(
+                color = if (splitCompare) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                else MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onSplitCompareChange(!splitCompare) }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = "Split-Screen Compare",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Left: Original video • Right: ${upscaleMode.label}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = splitCompare,
+                        onCheckedChange = onSplitCompareChange,
+                        modifier = Modifier.testTag("upscale_split_compare_switch")
+                    )
+                }
+            }
+        }
         Text(
-            text = "${upscaleMode.subtitle} • Single-pass GPU CAS & dark line-art shader (lightweight, zero lag).",
+            text = if (upscaleMode == AnimeUpscaleMode.OFF) {
+                "${upscaleMode.subtitle} • Multi-pass GPU super-resolution ready for 480p & 720p."
+            } else {
+                "${upscaleMode.subtitle} • Actually upscales output resolution with Catmull-Rom bicubic, line thinning & 9-tap CAS."
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun EarbudTuningCard(
+    selectedProfile: EarbudProfile,
+    detectedDevice: DetectedAudioDevice,
+    onSelectProfile: (EarbudProfile) -> Unit
+) {
+    val activeProfile = EarbudProfile.resolveActive(selectedProfile, detectedDevice.matchedProfile)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Headphones,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "Earbuds Tuning",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+            Surface(
+                color = if (detectedDevice.isHeadphoneOrEarbud) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                shape = RoundedCornerShape(999.dp)
+            ) {
+                Text(
+                    text = detectedDevice.deviceName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (detectedDevice.isHeadphoneOrEarbud) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            EarbudProfile.entries.forEach { profile ->
+                FilterChip(
+                    selected = selectedProfile == profile,
+                    onClick = { onSelectProfile(profile) },
+                    label = { Text(profile.shortLabel, maxLines = 1) },
+                    modifier = Modifier.testTag("earbud_profile_${profile.name.lowercase()}")
+                )
+            }
+        }
+
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = if (selectedProfile == EarbudProfile.AUTO) {
+                        "Auto → ${activeProfile.displayName}"
+                    } else {
+                        activeProfile.displayName
+                    },
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = activeProfile.eqSummary(),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = activeProfile.note,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
     }
 }
 
