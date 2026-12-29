@@ -1,0 +1,6 @@
+{
+  "name": "AnimeSort",
+  "description": "Intelligently parses messy anime filenames and sorts episodes from your Downloads folder into an organized collective anime library.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
